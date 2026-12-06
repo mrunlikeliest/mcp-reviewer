@@ -13,6 +13,10 @@ concurrency:
 
 jobs:
   review:
+    outputs:
+      source_url: ${{ steps.runtime_source.outputs.source_url }}
+      source_commit: ${{ steps.runtime_source.outputs.source_commit }}
+      source_subdirectory: ${{ steps.runtime_source.outputs.source_subdirectory }}
     if: >-
       github.event.issue.pull_request &&
       github.event.comment.body == '/review' &&
@@ -159,4 +163,134 @@ jobs:
               repo,
               issue_number: context.issue.number,
               body: `MCP review failed. See the [workflow logs](${url}). The review did not finish. Check any saved reports for partial results.`
+            });
+
+      - name: Export resolved source for runtime review
+        id: runtime_source
+        if: success() && steps.gate.outputs.accepted == 'true'
+        run: |
+          python - <<'PYCODE'
+          import json
+          import os
+          from pathlib import Path
+
+          sources = list(Path(".review-work").glob("source-*/source.json"))
+          if len(sources) == 1:
+              source = json.loads(sources[0].read_text())
+              values = {
+                  "source_url": source["repository_url"],
+                  "source_commit": source["commit_sha"],
+                  "source_subdirectory": source["subdirectory"] or "",
+              }
+              with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                  for key, value in values.items():
+                      if "\n" in value or "\r" in value:
+                          raise ValueError("Invalid output value.")
+                      output.write(f"{key}={value}\n")
+          PYCODE
+
+
+  runtime:
+    needs: review
+    if: needs.review.outputs.source_url != ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/runtime-discovery.yml
+    with:
+      repository_url: ${{ needs.review.outputs.source_url }}
+      commit: ${{ needs.review.outputs.source_commit }}
+      subdirectory: ${{ needs.review.outputs.source_subdirectory }}
+
+  runtime_report:
+    needs: [review, runtime]
+    if: always() && needs.runtime.result != 'skipped' && needs.review.outputs.source_url != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      issues: write
+      pull-requests: write
+
+    steps:
+      - name: Download runtime evidence
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: runtime-${{ github.run_id }}-${{ github.run_attempt }}
+          path: runtime-evidence
+
+      - name: Post runtime results
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea
+        env:
+          RUNTIME_JOB_RESULT: ${{ needs.runtime.result }}
+        with:
+          script: |
+            const fs = require('fs');
+
+            function readJson(path) {
+              try {
+                return JSON.parse(fs.readFileSync(path, 'utf8'));
+              } catch {
+                return {};
+              }
+            }
+
+            function safe(value) {
+              return String(value ?? 'Not available').replace(
+                /[^a-zA-Z0-9 .:/_-]/g,
+                character => `&#${character.charCodeAt(0)};`
+              );
+            }
+
+            const build = readJson('runtime-evidence/build.json');
+            const runtime = readJson('runtime-evidence/runtime.json');
+            const tools = Array.isArray(runtime.tools) ? runtime.tools : [];
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+
+            const lines = [
+              '## MCP runtime discovery',
+              '',
+              '| Check | Result |',
+              '| --- | --- |',
+              `| Runtime job | ${safe(process.env.RUNTIME_JOB_RESULT)} |`,
+              `| Image build | ${safe(build.status)} |`,
+              `| Dockerfile | ${build.generated_dockerfile === true ? 'Generated automatically' : build.generated_dockerfile === false ? 'Repository Dockerfile' : 'Not available'} |`,
+              `| Discovery | ${safe(runtime.status)} |`,
+              `| Tools discovered | ${tools.length} |`,
+              '',
+            ];
+
+            if (tools.length) {
+              lines.push(
+                '| Tool | Description |',
+                '| --- | --- |'
+              );
+              for (const tool of tools.slice(0, 30)) {
+                lines.push(
+                  `| ${safe(tool.name)} | ${safe(String(tool.description ?? '').slice(0, 300))} |`
+                );
+              }
+              if (tools.length > 30) {
+                lines.push('', 'Showing the first 30 tools.');
+              }
+            }
+
+            if (runtime.error) {
+              lines.push(
+                '',
+                `Discovery error: ${safe(String(runtime.error).slice(0, 1000))}`
+              );
+            }
+
+            lines.push(
+              '',
+              `[Workflow logs and evidence artifacts](${runUrl})`,
+              '',
+              'Discovery only. Tool-call tests and policy reassessment using runtime evidence have not run.'
+            );
+
+            await github.rest.issues.createComment({
+              ...context.repo,
+              issue_number: context.issue.number,
+              body: lines.join('\n'),
             });
