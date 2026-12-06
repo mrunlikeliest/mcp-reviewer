@@ -4,6 +4,7 @@ import json
 import re
 import subprocess
 from pathlib import Path
+from urllib.parse import quote
 
 from .extract_request import extract_request
 from .fetch_source import fetch_source
@@ -111,6 +112,32 @@ def append_scan(lines, request):
 
 
 
+
+def policy_citations(proposal, source):
+    if not proposal or not proposal["citations"]:
+        return "No cited evidence"
+
+    references = []
+    for citation in proposal["citations"][:3]:
+        path = citation.get("path")
+        start = citation.get("start_line")
+        end = citation.get("end_line")
+
+        if path and start is not None and end is not None:
+            url = (
+                f"{source['repository_url']}/blob/"
+                f"{source['commit_sha']}/{quote(path, safe='/')}"
+                f"#L{start}-L{end}"
+            )
+            kind = citation.get("kind", "source")
+            label = cell(f"{kind}: {path}:{start}-{end}")
+            references.append(f"[{label}]({url})")
+        else:
+            references.append(cell(citation["evidence_id"]))
+
+    return "; ".join(references)
+
+
 def append_policy(lines, request, source, scan):
     source_path = str(
         Path(source["source_directory"]).parent / "source.json"
@@ -145,8 +172,8 @@ def append_policy(lines, request, source, scan):
         "",
         "AI proposals are advisory and do not override validated results.",
         "",
-        "| Control | Validated status | AI proposal | Reason / missing evidence |",
-        "| --- | --- | --- | --- |",
+        "| Control | Validated status | AI proposal | Evidence | Reason / missing evidence |",
+        "| --- | --- | --- | --- | --- |",
     ])
 
     for control in baseline["controls"]:
@@ -155,7 +182,7 @@ def append_policy(lines, request, source, scan):
         reason = proposal["rationale"] if proposal else control["reason"]
         missing = (
             proposal["missing_evidence"]
-            if proposal else control["evidence_required"]
+            if proposal else []
         )
         if missing and control["status"] != "pass":
             reason += " Missing: " + "; ".join(missing[:3])
@@ -164,6 +191,7 @@ def append_policy(lines, request, source, scan):
             f"| {cell(control['control_id'] + ': ' + control['title'])} "
             f"| {cell(control['status'])} "
             f"| {cell(proposed)} "
+            f"| {policy_citations(proposal, source)} "
             f"| {cell(reason[:1200])} |"
         )
 
