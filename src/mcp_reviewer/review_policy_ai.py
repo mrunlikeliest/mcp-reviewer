@@ -121,6 +121,10 @@ def review_policy(evidence_path: str, purpose: str, validate_draft=False) -> dic
         "scanner_findings_included": min(30, len(scan["findings"])),
     }
 
+    evidence_hash = hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
     model = os.getenv("OPENAI_MODEL", "gpt-5.4-mini")
     response = None
     previous_usage = None
@@ -132,8 +136,9 @@ def review_policy(evidence_path: str, purpose: str, validate_draft=False) -> dic
             draft["commit_sha"] != evidence["commit_sha"]
             or draft["policy_sha256"] != baseline["policy_sha256"]
             or draft["purpose"] != purpose
+            or draft.get("evidence_sha256") != evidence_hash
         ):
-            raise ValueError("Saved draft belongs to a different review.")
+            raise ValueError("Saved draft does not match this evidence package. Run a fresh review.")
 
         model = draft["model"]
         review = PolicyReview.model_validate(draft["unvalidated_review"])
@@ -166,6 +171,7 @@ def review_policy(evidence_path: str, purpose: str, validate_draft=False) -> dic
             "commit_sha": evidence["commit_sha"],
             "policy_sha256": baseline["policy_sha256"],
             "purpose": purpose,
+            "evidence_sha256": evidence_hash,
             "unvalidated_review": review.model_dump(),
         }, indent=2),
         encoding="utf-8",
@@ -238,6 +244,7 @@ def review_policy(evidence_path: str, purpose: str, validate_draft=False) -> dic
     output = evidence_path.parent / "ai-policy.json"
     report = {
         "assessment_type": "advisory",
+        "evidence_sha256": evidence_hash,
         "model": model,
         "commit_sha": evidence["commit_sha"],
         "policy_version": policy["version"],
