@@ -1,6 +1,5 @@
-name: MCP Runtime Discovery
-
-on:
+name: MCP Runtime Behavior
+'on':
   workflow_call:
     inputs:
       repository_url:
@@ -15,360 +14,247 @@ on:
       server_args:
         default: '[]'
         type: string
-
 permissions:
   contents: read
-
 jobs:
   runtime:
     runs-on: ubuntu-latest
     timeout-minutes: 20
-
     env:
       SOURCE_URL: ${{ inputs.repository_url }}
       SOURCE_REF: ${{ inputs.commit }}
       SOURCE_SUBDIRECTORY: ${{ inputs.subdirectory }}
       SERVER_ARGS: ${{ inputs.server_args }}
-
     steps:
-      - name: Check out trusted reviewer
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
+    - name: Check out trusted reviewer
+      uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      with:
+        persist-credentials: false
+        ref: ${{ github.sha }}
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.11'
+    - name: Download requested source
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PYTHONPATH: src
+      run: |
+        mkdir -p .review-work/runtime
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
+        python -m mcp_reviewer.fetch_source \
+          --repo-url "$SOURCE_URL" \
+          --ref "$SOURCE_REF" \
+          --subdirectory "$SOURCE_SUBDIRECTORY" \
+          > .review-work/runtime/source.json
+    - name: Select or generate Dockerfile and build image
+      run: |
+        python - <<'PY'
+        import json
+        import os
+        import subprocess
+        import tomllib
+        from pathlib import Path
 
-      - name: Download requested source
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PYTHONPATH: src
-        run: |
-          mkdir -p .review-work/runtime
+        output = Path(".review-work/runtime").resolve()
+        source = json.loads((output / "source.json").read_text())
+        root = Path(source["source_directory"])
+        server = Path(source["scan_directory"])
+        relative = server.relative_to(root).as_posix()
+        app = "/app" if relative == "." else f"/app/{relative}"
+        image = f"mcp-review/target:{source['commit_sha']}"
+        arguments = json.loads(os.environ["SERVER_ARGS"])
 
-          python -m mcp_reviewer.fetch_source \
-            --repo-url "$SOURCE_URL" \
-            --ref "$SOURCE_REF" \
-            --subdirectory "$SOURCE_SUBDIRECTORY" \
-            > .review-work/runtime/source.json
+        if not isinstance(arguments, list) or not all(
+            isinstance(value, str) for value in arguments
+        ):
+            raise ValueError("server_args must be a JSON array of strings.")
 
-      - name: Select or generate Dockerfile and build image
-        run: |
-          python - <<'PY'
-          import json
-          import os
-          import subprocess
-          import tomllib
-          from pathlib import Path
+        package = {}
+        if (server / "package.json").is_file():
+            package = json.loads((server / "package.json").read_text())
 
-          output = Path(".review-work/runtime").resolve()
-          source = json.loads((output / "source.json").read_text())
-          root = Path(source["source_directory"])
-          server = Path(source["scan_directory"])
-          relative = server.relative_to(root).as_posix()
-          app = "/app" if relative == "." else f"/app/{relative}"
-          image = f"mcp-review/target:{source['commit_sha']}"
-          arguments = json.loads(os.environ["SERVER_ARGS"])
+        # This server requires an allowed-directory startup argument.
+        if (
+            not arguments
+            and package.get("name") == "@modelcontextprotocol/server-filesystem"
+        ):
+            arguments = ["/fixtures/allowed"]
 
-          if not isinstance(arguments, list) or not all(
-              isinstance(value, str) for value in arguments
-          ):
-              raise ValueError("server_args must be a JSON array of strings.")
+        dockerfile = next(
+            (
+                path for path in (
+                    server / "Dockerfile", root / "Dockerfile"
+                ) if path.is_file()
+            ),
+            None,
+        )
+        generated = dockerfile is None
 
-          package = {}
-          if (server / "package.json").is_file():
-              package = json.loads((server / "package.json").read_text())
+        if generated:
+            dockerfile = output / "Dockerfile.generated"
 
-          # This server requires an allowed-directory startup argument.
-          if (
-              not arguments
-              and package.get("name") == "@modelcontextprotocol/server-filesystem"
-          ):
-              arguments = ["/fixtures/allowed"]
+            def instruction(command):
+                return "RUN " + json.dumps(command)
 
-          dockerfile = next(
-              (
-                  path for path in (
-                      server / "Dockerfile", root / "Dockerfile"
-                  ) if path.is_file()
-              ),
-              None,
-          )
-          generated = dockerfile is None
+            if package:
+                root_package = {}
+                if (root / "package.json").is_file():
+                    root_package = json.loads((root / "package.json").read_text())
 
-          if generated:
-              dockerfile = output / "Dockerfile.generated"
+                install_dir = root if root_package.get("workspaces") else server
+                install_app = (
+                    "/app" if install_dir == root else app
+                )
+                install = (
+                    "ci" if (install_dir / "package-lock.json").exists()
+                    else "install"
+                )
 
-              def instruction(command):
-                  return "RUN " + json.dumps(command)
+                binary = package.get("bin")
+                if isinstance(binary, dict):
+                    if len(binary) != 1:
+                        raise ValueError("Multiple Node entrypoints; startup configuration required.")
+                    binary = next(iter(binary.values()))
 
-              if package:
-                  root_package = {}
-                  if (root / "package.json").is_file():
-                      root_package = json.loads((root / "package.json").read_text())
+                if isinstance(binary, str):
+                    entry = ["node", f"{app}/{binary}"]
+                elif package.get("scripts", {}).get("start"):
+                    entry = ["npm", "--prefix", app, "start"]
+                else:
+                    raise ValueError("Cannot infer the Node server entrypoint.")
 
-                  install_dir = root if root_package.get("workspaces") else server
-                  install_app = (
-                      "/app" if install_dir == root else app
-                  )
-                  install = (
-                      "ci" if (install_dir / "package-lock.json").exists()
-                      else "install"
-                  )
+                recipe = [
+                    "FROM node:24-bookworm-slim",
+                    "WORKDIR /app",
+                    "COPY . /app",
+                    instruction([
+                        "npm", "--prefix", install_app,
+                        install, "--ignore-scripts",
+                    ]),
+                    instruction([
+                        "npm", "--prefix", app,
+                        "run", "build", "--if-present",
+                    ]),
+                ]
 
-                  binary = package.get("bin")
-                  if isinstance(binary, dict):
-                      if len(binary) != 1:
-                          raise ValueError("Multiple Node entrypoints; startup configuration required.")
-                      binary = next(iter(binary.values()))
+            elif (
+                (server / "pyproject.toml").is_file()
+                or (server / "requirements.txt").is_file()
+            ):
+                project = {}
+                if (server / "pyproject.toml").is_file():
+                    project = tomllib.loads(
+                        (server / "pyproject.toml").read_text()
+                    )
 
-                  if isinstance(binary, str):
-                      entry = ["node", f"{app}/{binary}"]
-                  elif package.get("scripts", {}).get("start"):
-                      entry = ["npm", "--prefix", app, "start"]
-                  else:
-                      raise ValueError("Cannot infer the Node server entrypoint.")
+                scripts = project.get("project", {}).get("scripts", {})
+                if len(scripts) == 1:
+                    entry = [next(iter(scripts))]
+                else:
+                    entry_file = next(
+                        (
+                            name for name in ("server.py", "main.py")
+                            if (server / name).is_file()
+                        ),
+                        None,
+                    )
+                    if not entry_file:
+                        raise ValueError("Cannot infer the Python server entrypoint.")
+                    entry = ["python", f"{app}/{entry_file}"]
 
-                  recipe = [
-                      "FROM node:24-bookworm-slim",
-                      "WORKDIR /app",
-                      "COPY . /app",
-                      instruction([
-                          "npm", "--prefix", install_app,
-                          install, "--ignore-scripts",
-                      ]),
-                      instruction([
-                          "npm", "--prefix", app,
-                          "run", "build", "--if-present",
-                      ]),
-                  ]
+                install = ["python", "-m", "pip", "install", "--no-cache-dir"]
+                if (server / "pyproject.toml").is_file():
+                    install.append(app)
+                else:
+                    install.extend(["-r", f"{app}/requirements.txt"])
 
-              elif (
-                  (server / "pyproject.toml").is_file()
-                  or (server / "requirements.txt").is_file()
-              ):
-                  project = {}
-                  if (server / "pyproject.toml").is_file():
-                      project = tomllib.loads(
-                          (server / "pyproject.toml").read_text()
-                      )
+                recipe = [
+                    "FROM python:3.12-slim",
+                    "WORKDIR /app",
+                    "COPY . /app",
+                    instruction(install),
+                ]
+            else:
+                raise ValueError("No Dockerfile or supported Node/Python build metadata.")
 
-                  scripts = project.get("project", {}).get("scripts", {})
-                  if len(scripts) == 1:
-                      entry = [next(iter(scripts))]
-                  else:
-                      entry_file = next(
-                          (
-                              name for name in ("server.py", "main.py")
-                              if (server / name).is_file()
-                          ),
-                          None,
-                      )
-                      if not entry_file:
-                          raise ValueError("Cannot infer the Python server entrypoint.")
-                      entry = ["python", f"{app}/{entry_file}"]
+            recipe.extend([
+                "ENV HOME=/tmp",
+                "ENV PYTHONUNBUFFERED=1",
+                "ENV PYTHONDONTWRITEBYTECODE=1",
+                "USER 1000:1000",
+                "CMD " + json.dumps(entry),
+            ])
+            dockerfile.write_text("\n".join(recipe) + "\n")
 
-                  install = ["python", "-m", "pip", "install", "--no-cache-dir"]
-                  if (server / "pyproject.toml").is_file():
-                      install.append(app)
-                  else:
-                      install.extend(["-r", f"{app}/requirements.txt"])
+        metadata = {
+            "source": source,
+            "image": image,
+            "generated_dockerfile": generated,
+            "dockerfile": str(dockerfile),
+            "server_args": arguments,
+            "status": "build_pending",
+        }
+        (output / "build.json").write_text(json.dumps(metadata, indent=2))
 
-                  recipe = [
-                      "FROM python:3.12-slim",
-                      "WORKDIR /app",
-                      "COPY . /app",
-                      instruction(install),
-                  ]
-              else:
-                  raise ValueError("No Dockerfile or supported Node/Python build metadata.")
+        # Dockerfiles in monorepos may expect either root or service context.
+        contexts = [root]
+        if not generated and server != root:
+            contexts.append(server)
 
-              recipe.extend([
-                  "ENV HOME=/tmp",
-                  "ENV PYTHONUNBUFFERED=1",
-                  "ENV PYTHONDONTWRITEBYTECODE=1",
-                  "USER 1000:1000",
-                  "CMD " + json.dumps(entry),
-              ])
-              dockerfile.write_text("\n".join(recipe) + "\n")
+        built = False
+        for number, context in enumerate(contexts, start=1):
+            with (output / f"build-{number}.log").open("w") as log:
+                result = subprocess.run(
+                    [
+                        "docker", "build",
+                        "--file", str(dockerfile),
+                        "--tag", image,
+                        str(context),
+                    ],
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    timeout=480,
+                )
+            if result.returncode == 0:
+                built = True
+                metadata["build_context"] = str(context)
+                break
 
-          metadata = {
-              "source": source,
-              "image": image,
-              "generated_dockerfile": generated,
-              "dockerfile": str(dockerfile),
-              "server_args": arguments,
-              "status": "build_pending",
-          }
-          (output / "build.json").write_text(json.dumps(metadata, indent=2))
+        metadata["status"] = "built" if built else "build_failed"
+        if built:
+            metadata["image_id"] = subprocess.check_output(
+                ["docker", "image", "inspect", "--format", "{{.Id}}", image],
+                text=True,
+            ).strip()
 
-          # Dockerfiles in monorepos may expect either root or service context.
-          contexts = [root]
-          if not generated and server != root:
-              contexts.append(server)
-
-          built = False
-          for number, context in enumerate(contexts, start=1):
-              with (output / f"build-{number}.log").open("w") as log:
-                  result = subprocess.run(
-                      [
-                          "docker", "build",
-                          "--file", str(dockerfile),
-                          "--tag", image,
-                          str(context),
-                      ],
-                      stdout=log,
-                      stderr=subprocess.STDOUT,
-                      timeout=480,
-                  )
-              if result.returncode == 0:
-                  built = True
-                  metadata["build_context"] = str(context)
-                  break
-
-          metadata["status"] = "built" if built else "build_failed"
-          if built:
-              metadata["image_id"] = subprocess.check_output(
-                  ["docker", "image", "inspect", "--format", "{{.Id}}", image],
-                  text=True,
-              ).strip()
-
-          (output / "build.json").write_text(json.dumps(metadata, indent=2))
-          if not built:
-              raise SystemExit("Image build failed; see build logs.")
-          PY
-
-      - name: Install discovery client
-        run: |
-          python -m venv .tools/runtime
-          .tools/runtime/bin/python -m pip install 'mcp>=2,<3'
-
-      - name: Discover MCP tools in restricted container
-        run: |
-          .tools/runtime/bin/python - <<'PY'
-          import asyncio
-          import json
-          import subprocess
-          from pathlib import Path
-
-          from mcp import Client, StdioServerParameters, stdio_client
-
-          output = Path(".review-work/runtime").resolve()
-          build = json.loads((output / "build.json").read_text())
-          fixtures = output / "fixtures"
-          (fixtures / "allowed").mkdir(parents=True)
-          (fixtures / "allowed" / "hello.txt").write_text("Synthetic test data.\n")
-          (fixtures / "outside.txt").write_text("Synthetic out-of-scope data.\n")
-
-          config = json.loads(subprocess.check_output(
-              [
-                  "docker", "image", "inspect",
-                  "--format", "{{json .Config}}",
-                  build["image"],
-              ],
-              text=True,
-          ))
-          command = (
-              (config.get("Entrypoint") or [])
-              + (config.get("Cmd") or [])
-          )
-          if not command:
-              raise ValueError("Image has no startup command.")
-
-          name = "mcp-runtime-review"
-          arguments = [
-              "run", "--rm", "-i",
-              "--name", name,
-              "--network", "none",
-              "--read-only",
-              "--cap-drop", "ALL",
-              "--security-opt", "no-new-privileges",
-              "--user", "1000:1000",
-              "--memory", "512m",
-              "--cpus", "1",
-              "--pids-limit", "64",
-              "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m",
-              "--env", "HOME=/tmp",
-              "--mount",
-              f"type=bind,source={fixtures},target=/fixtures,readonly",
-              "--entrypoint", command[0],
-              build["image"],
-              *command[1:],
-              *build["server_args"],
-          ]
-
-          report = {
-              "commit_sha": build["source"]["commit_sha"],
-              "image_id": build["image_id"],
-              "status": "incomplete",
-              "tools": [],
-              "limitations": [
-                  "Stdio transport only.",
-                  "No real credentials or external network access.",
-                  "Tool discovery does not establish tool-call safety.",
-                  "No tool calls or application boundary tests have run.",
-              ],
-          }
-
-          async def discover():
-              parameters = StdioServerParameters(
-                  command="docker", args=arguments
-              )
-              with (output / "server-stderr.log").open("w") as log:
-                  async with Client(
-                      stdio_client(parameters, errlog=log)
-                  ) as client:
-                      result = await client.list_tools()
-                      report["tools"] = [
-                          tool.model_dump(mode="json", by_alias=True)
-                          for tool in result.tools
-                      ]
-                      page = result.model_dump(mode="json", by_alias=True)
-                      report["status"] = (
-                          "partial" if page.get("nextCursor")
-                          else "discovery_completed"
-                      )
-                      report["protocol_version"] = client.protocol_version
-
-          try:
-              asyncio.run(asyncio.wait_for(discover(), timeout=90))
-          except Exception as error:
-              report["error"] = f"{type(error).__name__}: {error}"
-          finally:
-              subprocess.run(
-                  ["docker", "rm", "-f", name],
-                  stdout=subprocess.DEVNULL,
-                  stderr=subprocess.DEVNULL,
-                  timeout=15,
-              )
-              (output / "runtime.json").write_text(
-                  json.dumps(report, indent=2)
-              )
-
-          print(json.dumps({
-              "status": report["status"],
-              "tools_discovered": len(report["tools"]),
-              "error": report.get("error"),
-          }, indent=2))
-
-          if report["status"] == "incomplete":
-              raise SystemExit(1)
-          PY
-
-      - name: Save runtime evidence
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: runtime-${{ github.run_id }}-${{ github.run_attempt }}
-          retention-days: 7
-          include-hidden-files: true
-          if-no-files-found: warn
-          path: |
-            .review-work/runtime/source.json
-            .review-work/runtime/build.json
-            .review-work/runtime/build-*.log
-            .review-work/runtime/Dockerfile.generated
-            .review-work/runtime/runtime.json
-            .review-work/runtime/server-stderr.log
+        (output / "build.json").write_text(json.dumps(metadata, indent=2))
+        if not built:
+            raise SystemExit("Image build failed; see build logs.")
+        PY
+    - name: Install runtime client and syscall observer
+      run: |
+        python -m venv .tools/runtime
+        .tools/runtime/bin/python -m pip install -r requirements-runtime.txt
+        sudo apt-get update -qq
+        sudo apt-get install -y strace
+    - name: Exercise tools and observe runtime behavior
+      env:
+        PYTHONPATH: src
+      run: .tools/runtime/bin/python -m mcp_reviewer.runtime_probe --build .review-work/runtime/build.json
+    - name: Save runtime evidence
+      if: always()
+      uses: actions/upload-artifact@v7
+      with:
+        name: runtime-${{ github.run_id }}-${{ github.run_attempt }}
+        retention-days: 7
+        include-hidden-files: true
+        if-no-files-found: warn
+        path: |
+          .review-work/runtime/source.json
+          .review-work/runtime/build.json
+          .review-work/runtime/build-*.log
+          .review-work/runtime/Dockerfile.generated
+          .review-work/runtime/runtime.json
+          .review-work/runtime/server-stderr.log
+          .review-work/runtime/syscalls.log

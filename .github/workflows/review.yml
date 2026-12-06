@@ -1,195 +1,128 @@
 name: MCP Review
-
-on:
+'on':
   issue_comment:
-    types: [created]
-
+    types:
+    - created
 permissions: {}
-
-# Serialize reviews so simultaneous requests cannot bypass the limits.
 concurrency:
   group: mcp-review
   cancel-in-progress: false
-
 jobs:
   review:
     outputs:
-      source_url: ${{ steps.runtime_source.outputs.source_url }}
-      source_commit: ${{ steps.runtime_source.outputs.source_commit }}
-      source_subdirectory: ${{ steps.runtime_source.outputs.source_subdirectory }}
-    if: >-
-      github.event.issue.pull_request &&
-      github.event.comment.body == '/review' &&
-      github.event.comment.user.type == 'User'
+      accepted: ${{ steps.gate.outputs.accepted }}
+      source_url: ${{ steps.prepare.outputs.source_url }}
+      source_commit: ${{ steps.prepare.outputs.source_commit }}
+      source_subdirectory: ${{ steps.prepare.outputs.source_subdirectory }}
+    if: github.event.issue.pull_request && github.event.comment.body == '/review' && github.event.comment.user.type == 'User'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-
+    timeout-minutes: 12
     permissions:
       contents: read
       issues: write
       pull-requests: write
-
     steps:
-      - name: Validate request and check limits
-        id: gate
-        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7
-        with:
-          script: |
-            core.setOutput('accepted', 'false');
+    - name: Validate request and check limits
+      id: gate
+      uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea
+      with:
+        script: |
+          core.setOutput('accepted', 'false');
 
-            const { owner, repo } = context.repo;
-            const issue_number = context.issue.number;
-            const marker = '<!-- mcp-review-accepted-v1 -->';
-            const now = Date.now();
+          const { owner, repo } = context.repo;
+          const issue_number = context.issue.number;
+          const marker = '<!-- mcp-review-accepted-v1 -->';
+          const now = Date.now();
 
-            const { data: pr } = await github.rest.pulls.get({
-              owner, repo, pull_number: issue_number
-            });
+          const { data: pr } = await github.rest.pulls.get({
+            owner, repo, pull_number: issue_number
+          });
 
-            if (pr.state !== 'open') {
-              core.notice('PR is closed.');
-              return;
-            }
+          if (pr.state !== 'open') {
+            core.notice('PR is closed.');
+            return;
+          }
 
-            const comments = await github.paginate(
-              github.rest.issues.listCommentsForRepo,
-              {
-                owner,
-                repo,
-                since: new Date(now - 86400000).toISOString(),
-                per_page: 100
-              }
-            );
-
-            const accepted = comments.filter(c =>
-              c.user.login === 'github-actions[bot]' &&
-              c.body.includes(marker) &&
-              Date.parse(c.created_at) >= now - 86400000
-            );
-
-            const coolingDown = accepted.some(c =>
-              c.issue_url.endsWith(`/issues/${issue_number}`) &&
-              Date.parse(c.created_at) > now - 600000
-            );
-
-            let rejection;
-            if (accepted.length >= 20) {
-              rejection = 'The repository has reached its limit of 20 review requests per rolling 24 hours.';
-            } else if (coolingDown) {
-              rejection = 'Please wait 10 minutes between review requests on this PR.';
-            }
-
-            if (rejection) {
-              await github.rest.issues.createComment({
-                owner, repo, issue_number, body: rejection
-              });
-              return;
-            }
-
-            await github.rest.issues.createComment({
+          const comments = await github.paginate(
+            github.rest.issues.listCommentsForRepo,
+            {
               owner,
               repo,
-              issue_number,
-              body: `${marker}\nRequest accepted. Extracting details and scanning MCP source.`
-            });
+              since: new Date(now - 86400000).toISOString(),
+              per_page: 100
+            }
+          );
 
-            core.setOutput('accepted', 'true');
+          const accepted = comments.filter(c =>
+            c.user.login === 'github-actions[bot]' &&
+            c.body.includes(marker) &&
+            Date.parse(c.created_at) >= now - 86400000
+          );
 
-      - name: Check out trusted reviewer code
-        if: steps.gate.outputs.accepted == 'true'
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
+          const coolingDown = accepted.some(c =>
+            c.issue_url.endsWith(`/issues/${issue_number}`) &&
+            Date.parse(c.created_at) > now - 600000
+          );
 
-      - name: Set up Python
-        if: steps.gate.outputs.accepted == 'true'
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
+          let rejection;
+          if (accepted.length >= 20) {
+            rejection = 'The repository has reached its limit of 20 review requests per rolling 24 hours.';
+          } else if (coolingDown) {
+            rejection = 'Please wait 10 minutes between review requests on this PR.';
+          }
 
-      - name: Install reviewer dependencies
-        if: steps.gate.outputs.accepted == 'true'
-        run: python -m pip install -r requirements.txt
-
-      - name: Install Semgrep
-        if: steps.gate.outputs.accepted == 'true'
-        run: |
-          python -m venv .tools/semgrep
-          .tools/semgrep/bin/python -m pip install -r requirements-semgrep.txt
-
-      - name: Review MCP source and post results
-        if: steps.gate.outputs.accepted == 'true'
-        env:
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-          OPENAI_MODEL: gpt-5.4-mini
-          GH_TOKEN: ${{ github.token }}
-          PYTHONPATH: src
-          PR_NUMBER: ${{ github.event.issue.number }}
-        run: |
-          python -m mcp_reviewer.github_review \
-            --repo "$GITHUB_REPOSITORY" \
-            --pr "$PR_NUMBER"
-
-      - name: Save review reports
-        if: always() && steps.gate.outputs.accepted == 'true'
-        uses: actions/upload-artifact@v7
-        with:
-          name: mcp-review-${{ github.run_id }}-${{ github.run_attempt }}
-          retention-days: 7
-          if-no-files-found: warn
-          include-hidden-files: true
-          path: |
-            .review-work/source-*/source.json
-            .review-work/scan-*/report.json
-            .review-work/scan-*/policy.json
-            .review-work/scan-*/evidence.json
-            .review-work/scan-*/ai-policy.json
-            .review-work/scan-*/ai-policy-draft.json
-            .review-work/scan-*/semgrep.json
-            .review-work/scan-*/stdout.log
-            .review-work/scan-*/stderr.log
-
-      - name: Report failure
-        if: failure() && steps.gate.outputs.accepted == 'true'
-        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7
-        with:
-          script: |
-            const { owner, repo } = context.repo;
-            const url = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
-
+          if (rejection) {
             await github.rest.issues.createComment({
-              owner,
-              repo,
-              issue_number: context.issue.number,
-              body: `MCP review failed. See the [workflow logs](${url}). The review did not finish. Check any saved reports for partial results.`
+              owner, repo, issue_number, body: rejection
             });
+            return;
+          }
 
-      - name: Export resolved source for runtime review
-        id: runtime_source
-        if: success() && steps.gate.outputs.accepted == 'true'
-        run: |
-          python - <<'PYCODE'
-          import json
-          import os
-          from pathlib import Path
+          await github.rest.issues.createComment({
+            owner,
+            repo,
+            issue_number,
+            body: `${marker}\nRequest accepted. Collecting static and runtime evidence for the consolidated assessment.`
+          });
 
-          sources = list(Path(".review-work").glob("source-*/source.json"))
-          if len(sources) == 1:
-              source = json.loads(sources[0].read_text())
-              values = {
-                  "source_url": source["repository_url"],
-                  "source_commit": source["commit_sha"],
-                  "source_subdirectory": source["subdirectory"] or "",
-              }
-              with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-                  for key, value in values.items():
-                      if "\n" in value or "\r" in value:
-                          raise ValueError("Invalid output value.")
-                      output.write(f"{key}={value}\n")
-          PYCODE
-
-
+          core.setOutput('accepted', 'true');
+    - name: Check out trusted reviewer
+      uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      with: &id001
+        ref: ${{ github.sha }}
+        persist-credentials: false
+      if: steps.gate.outputs.accepted == 'true'
+    - uses: actions/setup-python@v5
+      with: &id002
+        python-version: '3.11'
+      if: steps.gate.outputs.accepted == 'true'
+    - name: Install static reviewer
+      if: steps.gate.outputs.accepted == 'true'
+      run: |
+        python -m pip install -r requirements.txt
+        python -m venv .tools/semgrep
+        .tools/semgrep/bin/python -m pip install -r requirements-semgrep.txt
+    - name: Prepare static evidence
+      id: prepare
+      if: steps.gate.outputs.accepted == 'true'
+      env:
+        OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        OPENAI_MODEL: gpt-5.4-mini
+        GH_TOKEN: ${{ github.token }}
+        PYTHONPATH: src
+      run: python -m mcp_reviewer.prepare_review
+    - name: Save static evidence
+      if: always() && steps.gate.outputs.accepted == 'true'
+      uses: actions/upload-artifact@v7
+      with:
+        name: static-${{ github.run_id }}-${{ github.run_attempt }}
+        retention-days: 7
+        include-hidden-files: true
+        if-no-files-found: warn
+        path: |
+          .review-work/static/*.json
+          .review-work/scan-*/semgrep.json
+          .review-work/scan-*/*.log
   runtime:
     needs: review
     if: needs.review.outputs.source_url != ''
@@ -200,97 +133,54 @@ jobs:
       repository_url: ${{ needs.review.outputs.source_url }}
       commit: ${{ needs.review.outputs.source_commit }}
       subdirectory: ${{ needs.review.outputs.source_subdirectory }}
-
-  runtime_report:
-    needs: [review, runtime]
-    if: always() && needs.runtime.result != 'skipped' && needs.review.outputs.source_url != ''
+  assessment:
+    needs:
+    - review
+    - runtime
+    if: always() && needs.review.outputs.accepted == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
     permissions:
+      contents: read
       actions: read
       issues: write
       pull-requests: write
-
     steps:
-      - name: Download runtime evidence
-        continue-on-error: true
-        uses: actions/download-artifact@v4
-        with:
-          name: runtime-${{ github.run_id }}-${{ github.run_attempt }}
-          path: runtime-evidence
-
-      - name: Post runtime results
-        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea
-        env:
-          RUNTIME_JOB_RESULT: ${{ needs.runtime.result }}
-        with:
-          script: |
-            const fs = require('fs');
-
-            function readJson(path) {
-              try {
-                return JSON.parse(fs.readFileSync(path, 'utf8'));
-              } catch {
-                return {};
-              }
-            }
-
-            function safe(value) {
-              return String(value ?? 'Not available').replace(
-                /[^a-zA-Z0-9 .:/_-]/g,
-                character => `&#${character.charCodeAt(0)};`
-              );
-            }
-
-            const build = readJson('runtime-evidence/build.json');
-            const runtime = readJson('runtime-evidence/runtime.json');
-            const tools = Array.isArray(runtime.tools) ? runtime.tools : [];
-            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
-
-            const lines = [
-              '## MCP runtime discovery',
-              '',
-              '| Check | Result |',
-              '| --- | --- |',
-              `| Runtime job | ${safe(process.env.RUNTIME_JOB_RESULT)} |`,
-              `| Image build | ${safe(build.status)} |`,
-              `| Dockerfile | ${build.generated_dockerfile === true ? 'Generated automatically' : build.generated_dockerfile === false ? 'Repository Dockerfile' : 'Not available'} |`,
-              `| Discovery | ${safe(runtime.status)} |`,
-              `| Tools discovered | ${tools.length} |`,
-              '',
-            ];
-
-            if (tools.length) {
-              lines.push(
-                '| Tool | Description |',
-                '| --- | --- |'
-              );
-              for (const tool of tools.slice(0, 30)) {
-                lines.push(
-                  `| ${safe(tool.name)} | ${safe(String(tool.description ?? '').slice(0, 300))} |`
-                );
-              }
-              if (tools.length > 30) {
-                lines.push('', 'Showing the first 30 tools.');
-              }
-            }
-
-            if (runtime.error) {
-              lines.push(
-                '',
-                `Discovery error: ${safe(String(runtime.error).slice(0, 1000))}`
-              );
-            }
-
-            lines.push(
-              '',
-              `[Workflow logs and evidence artifacts](${runUrl})`,
-              '',
-              'Discovery only. Tool-call tests and policy reassessment using runtime evidence have not run.'
-            );
-
-            await github.rest.issues.createComment({
-              ...context.repo,
-              issue_number: context.issue.number,
-              body: lines.join('\n'),
-            });
+    - name: Check out trusted reviewer
+      uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      with: *id001
+    - uses: actions/setup-python@v5
+      with: *id002
+    - name: Install final assessor
+      run: python -m pip install -r requirements.txt
+    - name: Download static evidence
+      continue-on-error: true
+      uses: actions/download-artifact@v4
+      with:
+        name: static-${{ github.run_id }}-${{ github.run_attempt }}
+        path: review-input/static
+    - name: Download runtime evidence
+      continue-on-error: true
+      uses: actions/download-artifact@v4
+      with:
+        name: runtime-${{ github.run_id }}-${{ github.run_attempt }}
+        path: review-input/runtime
+    - name: Assess combined evidence and update the single PR report
+      env:
+        OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        OPENAI_MODEL: gpt-5.4-mini
+        GH_TOKEN: ${{ github.token }}
+        PYTHONPATH: src
+      run: |
+        python -m mcp_reviewer.final_report \
+          --static review-input/static/static \
+          --runtime review-input/runtime
+    - name: Save final scored assessment
+      if: always()
+      uses: actions/upload-artifact@v7
+      with:
+        name: assessment-${{ github.run_id }}-${{ github.run_attempt }}
+        retention-days: 7
+        include-hidden-files: true
+        if-no-files-found: warn
+        path: .review-work/final/

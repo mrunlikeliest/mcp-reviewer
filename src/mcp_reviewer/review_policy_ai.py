@@ -28,6 +28,9 @@ class Assessment(BaseModel):
     citations: list[Citation]
     missing_evidence: list[str]
     remediation: str | None
+    suggested_score: int | None
+    present_controls: list[str]
+    insecure_behaviors: list[str]
 
 
 class PolicyReview(BaseModel):
@@ -58,10 +61,24 @@ it is absent from an excerpt.
 Use needs_review when evidence or applicability is uncertain.
 not_applicable requires evidence establishing non-applicability.
 Explain missing evidence and practical remediation.
+Assess the supplied runtime observations together with source and Semgrep.
+Suggested scores are advisory: null=unverified; 0=demonstrated absent/bypassed;
+1=major observed weaknesses; 2=partial control with significant gaps;
+3=implemented with limited validation; 4=validated within the tested scope;
+5=all required evidence and defined tests satisfied. Never award 5 from snippets.
+Every numeric score needs relevant evidence; use null for unknown applicability.
+Distinguish controls present, observed insecure behavior, and missing evidence.
+A writable synthetic workspace is deliberate: do not claim sandbox read-only
+mounts establish application read-only policy. Default write behavior is not a
+vulnerability unless it conflicts with the requested purpose/configuration.
+Syscalls show attempts; a blocked connection does not prove data exfiltration.
+Missing captured stderr records do not prove absence of external audit logging.
+The harness sandbox does not prove the production deployment is isolated.
+Stdio testing does not validate remote authentication, authorization or OAuth.
 """
 
 
-def review_policy(evidence_path: str, purpose: str, validate_draft=False) -> dict:
+def review_policy(evidence_path: str, purpose: str, validate_draft=False, runtime_path=None) -> dict:
     if not purpose.strip() or len(purpose) > 4000:
         raise ValueError("Purpose must contain 1 to 4,000 characters.")
 
@@ -107,6 +124,27 @@ def review_policy(evidence_path: str, purpose: str, validate_draft=False) -> dic
 
     for number, finding in enumerate(scan["findings"][:30], start=1):
         catalog[f"FINDING-{number:03d}"] = finding
+
+    if runtime_path:
+        runtime = json.loads(Path(runtime_path).read_text())
+        if runtime.get("commit_sha") != evidence["commit_sha"]:
+            raise ValueError("Runtime and static evidence refer to different commits.")
+        catalog["RUNTIME"] = {
+            "status": runtime.get("status"),
+            "transport": runtime.get("transport"),
+            "launch_arguments": runtime.get("launch_arguments"),
+            "discovery_complete": runtime.get("discovery_complete"),
+            "runtime_configuration": runtime.get("runtime_configuration"),
+            "limitations": runtime.get("limitations", []),
+            "tools": [{"name": t.get("name"), "description": str(t.get("description", ""))[:300],
+                       "annotations": t.get("annotations")} for t in runtime.get("tools", [])[:30]],
+        }
+        for probe in runtime.get("probes", [])[:30]:
+            catalog[probe["id"]] = {k: (v[:2000] if isinstance(v, str) else v) for k, v in probe.items()}
+        catalog["BEHAVIOR"] = runtime.get("behavior", {})
+        if isinstance(catalog["BEHAVIOR"], dict):
+            catalog["BEHAVIOR"] = {**catalog["BEHAVIOR"], "events": catalog["BEHAVIOR"].get("events", [])[:30]}
+        catalog["AUDIT"] = runtime.get("audit", {})
 
     # Provenance is already assessed deterministically.
     controls = [c for c in policy["controls"] if c["id"] != "MCP-001"]
@@ -232,6 +270,9 @@ def review_policy(evidence_path: str, purpose: str, validate_draft=False) -> dic
                 "A new assessment grounded in validated source evidence."
             )
             item.remediation = None
+            item.suggested_score = None
+            item.present_controls = []
+            item.insecure_behaviors = []
 
     validated_review = review.model_dump()
     for assessment in validated_review["assessments"]:
@@ -270,5 +311,6 @@ if __name__ == "__main__":
     parser.add_argument("--evidence", required=True)
     parser.add_argument("--purpose", required=True)
     parser.add_argument("--validate-draft", action="store_true")
+    parser.add_argument("--runtime")
     args = parser.parse_args()
-    print(json.dumps(review_policy(args.evidence, args.purpose, args.validate_draft), indent=2))
+    print(json.dumps(review_policy(args.evidence, args.purpose, args.validate_draft, args.runtime), indent=2))
