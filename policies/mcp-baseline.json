@@ -1,0 +1,100 @@
+{
+  "id": "mcp-security-baseline",
+  "version": "0.1.0",
+  "sources": {
+    "mcp": "https://modelcontextprotocol.io/docs/2026-07-28/tutorials/security/security_best_practices",
+    "owasp": "https://cheatsheetseries.owasp.org/cheatsheets/MCP_Security_Cheat_Sheet.html"
+  },
+  "assessment_rules": {
+    "pass": "Evidence demonstrates the requirement within an explicitly documented review scope.",
+    "fail": "Validated evidence demonstrates a violation of an applicable requirement.",
+    "needs_review": "Evidence, applicability, or scan coverage is missing, ambiguous, or incomplete.",
+    "not_applicable": "Evidence establishes that the control does not apply; include the reason.",
+    "no_findings": "Zero scanner findings alone cannot establish a control pass.",
+    "ai_results": "AI assessments are advisory until validated.",
+    "citations": "Every assessment must reference collected evidence or explicitly state that evidence is missing.",
+    "overall": "Any confirmed failure yields fail. Otherwise, any unresolved control or incomplete scan yields needs_review. Pass requires all applicable controls to pass."
+  },
+  "controls": [
+    {
+      "id": "MCP-001",
+      "title": "Review provenance and coverage",
+      "applies_when": "Always",
+      "requirement": "Identify the reviewed commit, policy version, scan scope, and analysis limitations.",
+      "evidence_required": ["Resolved commit SHA", "Scanner report and diagnostics", "Policy version"],
+      "references": ["project baseline"]
+    },
+    {
+      "id": "MCP-002",
+      "title": "Capabilities match intended purpose",
+      "applies_when": "Always",
+      "requirement": "Tools, credentials, and permissions must be limited to the declared purpose.",
+      "evidence_required": ["Declared purpose", "Tool handlers or discovered definitions", "Permission configuration"],
+      "references": ["owasp#1-principle-of-least-privilege"]
+    },
+    {
+      "id": "MCP-003",
+      "title": "Input and execution safety",
+      "applies_when": "Tools process caller-controlled input",
+      "requirement": "Validate tool inputs and prevent unsafe interpretation as commands, code, or queries.",
+      "evidence_required": ["Input schemas", "Relevant source paths and validation logic", "Applicable scan findings or targeted tests"],
+      "references": ["owasp#5-input-and-output-validation"]
+    },
+    {
+      "id": "MCP-004",
+      "title": "Filesystem and network boundaries",
+      "applies_when": "Tools access files or network destinations",
+      "requirement": "Enforce intended filesystem roots and network destinations, including traversal and SSRF protections.",
+      "evidence_required": ["Access configuration", "Boundary enforcement code", "Boundary tests or deployment evidence"],
+      "references": ["mcp#server-side-request-forgery-ssrf", "owasp#3-sandbox-and-isolate-mcp-servers"]
+    },
+    {
+      "id": "MCP-005",
+      "title": "Remote identity and authorization",
+      "applies_when": "The intended deployment exposes a remote MCP endpoint",
+      "requirement": "Require authenticated access and enforce authorization for protected tools and resources.",
+      "evidence_required": ["Transport and deployment configuration", "Authentication boundary", "Authorization enforcement and tests"],
+      "references": ["owasp#6-authentication-authorization-transport-security", "project baseline"]
+    },
+    {
+      "id": "MCP-006",
+      "title": "Token validation and audience separation",
+      "applies_when": "The server accepts OAuth access tokens",
+      "requirement": "Validate access tokens for this server and do not pass incoming MCP access tokens to unrelated upstream APIs.",
+      "evidence_required": ["Token validation configuration", "Incoming and upstream credential flows", "Relevant negative tests"],
+      "references": ["mcp#token-passthrough"]
+    },
+    {
+      "id": "MCP-007",
+      "title": "Tool definition integrity",
+      "applies_when": "The server exposes tools",
+      "requirement": "Tool descriptions and schemas must accurately describe behavior and contain no instructions to bypass controls or misuse other tools.",
+      "evidence_required": ["Tool descriptions and schemas", "Corresponding handlers", "Definition provenance or runtime discovery"],
+      "references": ["owasp#2-tool-description-schema-integrity"]
+    },
+    {
+      "id": "MCP-008",
+      "title": "Credential protection",
+      "applies_when": "The server uses credentials or handles sensitive data",
+      "requirement": "Do not embed live credentials in source or expose credentials through tool responses and logs.",
+      "evidence_required": ["Credential loading paths", "Response and logging code", "Relevant findings and redaction tests"],
+      "references": ["owasp#1-principle-of-least-privilege", "owasp#10-monitoring-logging-auditing"]
+    },
+    {
+      "id": "MCP-009",
+      "title": "Runtime isolation",
+      "applies_when": "Always",
+      "requirement": "The intended deployment must restrict filesystem, network, and process privileges to the server's needs.",
+      "evidence_required": ["Deployment or sandbox configuration", "Effective permissions and mounts", "Runtime enforcement evidence"],
+      "references": ["owasp#3-sandbox-and-isolate-mcp-servers"]
+    },
+    {
+      "id": "MCP-010",
+      "title": "Sensitive action approval",
+      "applies_when": "Tools can perform destructive, financial, or other sensitive state-changing actions",
+      "requirement": "Require an enforceable approval boundary appropriate to the action; tool annotations alone are insufficient.",
+      "evidence_required": ["Sensitive tool inventory", "Approval enforcement in server or trusted client", "Approval bypass tests"],
+      "references": ["owasp#4-human-in-the-loop-for-sensitive-actions"]
+    }
+  ]
+}
