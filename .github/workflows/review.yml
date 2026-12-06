@@ -1,0 +1,52 @@
+name: MCP Review
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  review:
+    if: >-
+      github.event.issue.pull_request &&
+      github.event.comment.body == '/review'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    permissions:
+      issues: write
+      pull-requests: read
+
+    steps:
+      - name: Acknowledge review request
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const username = context.payload.comment.user.login;
+            const issue_number = context.issue.number;
+
+            const { data: pr } = await github.rest.pulls.get({
+              owner,
+              repo,
+              pull_number: issue_number
+            });
+
+            if (pr.state !== 'open') {
+              core.notice('Review requires an open PR.');
+              return;
+            }
+
+            await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number,
+              body: [
+                '### MCP review request accepted',
+                '',
+                `Requested by @${username}.`,
+                '',
+                'The /review trigger is working. Scanning is not connected yet.'
+              ].join('\n')
+            });
