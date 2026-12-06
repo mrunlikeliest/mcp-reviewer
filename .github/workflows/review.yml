@@ -6,35 +6,79 @@ on:
 
 permissions: {}
 
+# Serialize reviews so simultaneous requests cannot bypass the limits.
+concurrency:
+  group: mcp-review
+  cancel-in-progress: false
+
 jobs:
   review:
     if: >-
       github.event.issue.pull_request &&
-      github.event.comment.body == '/review'
+      github.event.comment.body == '/review' &&
+      github.event.comment.user.type == 'User'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
 
     permissions:
+      contents: read
       issues: write
       pull-requests: read
 
     steps:
-      - name: Acknowledge review request
+      - name: Validate request and check limits
+        id: gate
         uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7
         with:
           script: |
+            core.setOutput('accepted', 'false');
+
             const { owner, repo } = context.repo;
-            const username = context.payload.comment.user.login;
             const issue_number = context.issue.number;
+            const marker = '<!-- mcp-review-accepted-v1 -->';
+            const now = Date.now();
 
             const { data: pr } = await github.rest.pulls.get({
-              owner,
-              repo,
-              pull_number: issue_number
+              owner, repo, pull_number: issue_number
             });
 
             if (pr.state !== 'open') {
-              core.notice('Review requires an open PR.');
+              core.notice('PR is closed.');
+              return;
+            }
+
+            const comments = await github.paginate(
+              github.rest.issues.listCommentsForRepo,
+              {
+                owner,
+                repo,
+                since: new Date(now - 86400000).toISOString(),
+                per_page: 100
+              }
+            );
+
+            const accepted = comments.filter(c =>
+              c.user.login === 'github-actions[bot]' &&
+              c.body.includes(marker) &&
+              Date.parse(c.created_at) >= now - 86400000
+            );
+
+            const coolingDown = accepted.some(c =>
+              c.issue_url.endsWith(`/issues/${issue_number}`) &&
+              Date.parse(c.created_at) > now - 600000
+            );
+
+            let rejection;
+            if (accepted.length >= 20) {
+              rejection = 'The repository has reached its limit of 20 review requests per rolling 24 hours.';
+            } else if (coolingDown) {
+              rejection = 'Please wait 10 minutes between review requests on this PR.';
+            }
+
+            if (rejection) {
+              await github.rest.issues.createComment({
+                owner, repo, issue_number, body: rejection
+              });
               return;
             }
 
@@ -42,11 +86,52 @@ jobs:
               owner,
               repo,
               issue_number,
-              body: [
-                '### MCP review request accepted',
-                '',
-                `Requested by @${username}.`,
-                '',
-                'The /review trigger is working. Scanning is not connected yet.'
-              ].join('\n')
+              body: `${marker}\nRequest accepted. Extracting MCP server details.`
+            });
+
+            core.setOutput('accepted', 'true');
+
+      - name: Check out trusted reviewer code
+        if: steps.gate.outputs.accepted == 'true'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Set up Python
+        if: steps.gate.outputs.accepted == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install reviewer dependencies
+        if: steps.gate.outputs.accepted == 'true'
+        run: python -m pip install -r requirements.txt
+
+      - name: Extract request and post results
+        if: steps.gate.outputs.accepted == 'true'
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_MODEL: gpt-5.4-mini
+          GH_TOKEN: ${{ github.token }}
+          PYTHONPATH: src
+          PR_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          python -m mcp_reviewer.github_review \
+            --repo "$GITHUB_REPOSITORY" \
+            --pr "$PR_NUMBER"
+
+      - name: Report failure
+        if: failure() && steps.gate.outputs.accepted == 'true'
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const url = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+
+            await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number: context.issue.number,
+              body: `MCP request extraction failed. See the [workflow logs](${url}). No security assessment was completed.`
             });
