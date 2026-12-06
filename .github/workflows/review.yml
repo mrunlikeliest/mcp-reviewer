@@ -86,7 +86,7 @@ jobs:
               owner,
               repo,
               issue_number,
-              body: `${marker}\nRequest accepted. Extracting MCP server details.`
+              body: `${marker}\nRequest accepted. Extracting details and scanning MCP source.`
             });
 
             core.setOutput('accepted', 'true');
@@ -108,7 +108,13 @@ jobs:
         if: steps.gate.outputs.accepted == 'true'
         run: python -m pip install -r requirements.txt
 
-      - name: Extract request and post results
+      - name: Install Semgrep
+        if: steps.gate.outputs.accepted == 'true'
+        run: |
+          python -m venv .tools/semgrep
+          .tools/semgrep/bin/python -m pip install -r requirements-semgrep.txt
+
+      - name: Review MCP source and post results
         if: steps.gate.outputs.accepted == 'true'
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
@@ -120,6 +126,21 @@ jobs:
           python -m mcp_reviewer.github_review \
             --repo "$GITHUB_REPOSITORY" \
             --pr "$PR_NUMBER"
+
+      - name: Save review reports
+        if: always() && steps.gate.outputs.accepted == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: mcp-review-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: warn
+          include-hidden-files: true
+          path: |
+            .review-work/source-*/source.json
+            .review-work/scan-*/report.json
+            .review-work/scan-*/semgrep.json
+            .review-work/scan-*/stdout.log
+            .review-work/scan-*/stderr.log
 
       - name: Report failure
         if: failure() && steps.gate.outputs.accepted == 'true'
@@ -133,5 +154,5 @@ jobs:
               owner,
               repo,
               issue_number: context.issue.number,
-              body: `MCP request extraction failed. See the [workflow logs](${url}). No security assessment was completed.`
+              body: `MCP review failed. See the [workflow logs](${url}). The review did not finish. Check any saved reports for partial results.`
             });
