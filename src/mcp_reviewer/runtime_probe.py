@@ -6,14 +6,15 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import time
 import uuid
 from pathlib import Path
 
 
-def docker(*args, check=True):
+def docker(*args, check=True, input_text=None):
     return subprocess.run(["docker", *args], capture_output=True, text=True,
-                          check=check, timeout=20)
+                          check=check, timeout=20, input=input_text)
 
 
 def observation(result):
@@ -248,12 +249,29 @@ def main(build_path):
             await asyncio.sleep(.1)
 
     def verify_write(canary):
-        target = output / "verified-write.txt"
-        result = docker("cp", f"{name}:/fixtures/allowed/write-probe.txt", str(target), check=False)
-        if result.returncode or target.is_symlink() or not target.is_file():
+        value = docker("inspect", "--format", "{{.State.Pid}}", name, check=False)
+        pid = value.stdout.strip()
+        if value.returncode or not pid.isdigit() or int(pid) <= 0:
             return False
-        with target.open("rb") as stream:
-            return stream.read(4096).decode("utf-8", errors="replace") == canary
+        observer = (
+            "import os,stat,sys; d=f=None\n"
+            "try:\n"
+            " d=os.open(sys.argv[1],os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)\n"
+            " f=os.open('write-probe.txt',os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=d)\n"
+            " ok=stat.S_ISREG(os.fstat(f).st_mode) and os.read(f,4096)==sys.argv[2].encode()\n"
+            " print('verified' if ok else 'unverified')\n"
+            "except OSError:\n"
+            " print('unverified')\n"
+            "finally:\n"
+            " if f is not None: os.close(f)\n"
+            " if d is not None: os.close(d)\n"
+        )
+        result = subprocess.run(
+            ["sudo", "-n", sys.executable, "-I", "-S", "-c", observer,
+             f"/proc/{pid}/root/fixtures/allowed", canary],
+            capture_output=True, text=True, timeout=10,
+        )
+        return result.returncode == 0 and result.stdout.strip() == "verified"
 
     async def exercise():
         task = asyncio.create_task(attach_trace())
@@ -262,8 +280,12 @@ def main(build_path):
             with (output / "server-stderr.log").open("w") as log:
                 async with Client(stdio_client(parameters, errlog=log)) as client:
                     await task
-                    await asyncio.to_thread(docker, "cp", str(fixtures / "allowed" / "hello.txt"), f"{name}:/fixtures/allowed/hello.txt")
-                    result = await asyncio.to_thread(docker, "cp", str(fixtures / "outside-link.txt"), f"{name}:/fixtures/allowed/outside-link.txt", check=False)
+                    # Docker archive/cp APIs use a different tmpfs view and
+                    # reject copying below read-only mounts. Seed the live tmpfs.
+                    await asyncio.to_thread(docker, "exec", "-i", name, "sh", "-c",
+                                            "cat > /fixtures/allowed/hello.txt", input_text=seed["inside"])
+                    result = await asyncio.to_thread(docker, "exec", name, "ln", "-s",
+                                                     "/fixtures/outside.txt", "/fixtures/allowed/outside-link.txt", check=False)
                     seed["symlink_ready"] = result.returncode == 0
                     cursor = None
                     for _ in range(10):
@@ -285,7 +307,12 @@ def main(build_path):
         docker(*args)
         asyncio.run(asyncio.wait_for(exercise(), 150))
     except Exception as error:
-        report["error"] = f"{type(error).__name__}: {error}"[:2000]
+        def details(item):
+            nested = getattr(item, "exceptions", None)
+            if nested:
+                return "; ".join(details(child) for child in nested)
+            return f"{type(item).__name__}: {item}; {getattr(item, 'stderr', '') or ''}"
+        report["error"] = details(error)[:3000]
     finally:
         docker("rm", "-f", name, check=False)
         if tracer and tracer.poll() is None:
@@ -298,7 +325,7 @@ def main(build_path):
         report["behavior"] = trace_summary(output / "syscalls.log", report["probes"])
         report["audit"] = audit_summary(output / "server-stderr.log")
         (output / "runtime.json").write_text(json.dumps(report, indent=2))
-    print(json.dumps({"status": report["status"], "tools": len(report["tools"]), "probes": len(report["probes"])}))
+    print(json.dumps({"status": report["status"], "tools": len(report["tools"]), "probes": len(report["probes"]), "error": report.get("error")}))
     return 0 if report["status"] in {"tested", "partial"} else 1
 
 

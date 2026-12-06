@@ -93,7 +93,7 @@ def score_controls(policy, scan, runtime, ai, purpose, source=None):
             row['runtime_evidence'] = ['PROBE-WRITE'] if write else []
             if readonly and write.get('write_permitted') is True:
                 row.update(score=0, basis='Confirmed test-configuration mismatch', status='fail',
-                           why='The declared purpose is read-only, but a write tool created a file verified independently through Docker in a writable synthetic workspace.',
+                           why='The declared purpose is read-only, but a write tool created a file verified by the host observer through the live container filesystem in a writable synthetic workspace.',
                            gaps=['Default test launch permits a capability outside the declared purpose.'],
                            fix='Enable enforced read-only mode or remove write tools; rerun the same canary test. This is a configuration finding, not proof that every deployment is vulnerable.')
         if identifier in {'MCP-005', 'MCP-006'} and runtime.get('transport') == 'stdio':
