@@ -138,6 +138,10 @@ jobs:
           path: |
             .review-work/source-*/source.json
             .review-work/scan-*/report.json
+            .review-work/scan-*/policy.json
+            .review-work/scan-*/evidence.json
+            .review-work/scan-*/ai-policy.json
+            .review-work/scan-*/ai-policy-draft.json
             .review-work/scan-*/semgrep.json
             .review-work/scan-*/stdout.log
             .review-work/scan-*/stderr.log

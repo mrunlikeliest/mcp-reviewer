@@ -3,10 +3,14 @@ import html
 import json
 import re
 import subprocess
+from pathlib import Path
 
 from .extract_request import extract_request
 from .fetch_source import fetch_source
 from .scan_source import scan_source
+from .evaluate_policy import evaluate_policy
+from .collect_evidence import collect_evidence
+from .review_policy_ai import review_policy
 
 
 
@@ -103,9 +107,81 @@ def append_scan(lines, request):
             "**Scan coverage is incomplete. This result requires review.**",
         ])
 
+    append_policy(lines, request, source, scan)
+
+
+
+def append_policy(lines, request, source, scan):
+    source_path = str(
+        Path(source["source_directory"]).parent / "source.json"
+    )
+    baseline_result = evaluate_policy(source_path, scan["report_path"])
+    baseline = json.loads(
+        Path(baseline_result["report_path"]).read_text()
+    )
+
+    ai = None
+    try:
+        evidence = collect_evidence(source_path, scan["report_path"])
+        ai_result = review_policy(evidence["report_path"], request.purpose)
+        ai = json.loads(Path(ai_result["report_path"]).read_text())
+    except Exception as error:
+        print(
+            f"AI policy assessment failed: {type(error).__name__}",
+            file=__import__("sys").stderr,
+        )
+
+    proposals = {
+        item["control_id"]: item
+        for item in (ai["assessments"] if ai else [])
+    }
+
     lines.extend([
         "",
-        "Static analysis only. Policy evaluation and runtime testing have not run.",
+        "## Policy assessment",
+        "",
+        f"Policy: {cell(baseline['policy_id'])} v{cell(baseline['policy_version'])}",
+        f"Overall status: **{cell(baseline['overall_status'])}**",
+        "",
+        "AI proposals are advisory and do not override validated results.",
+        "",
+        "| Control | Validated status | AI proposal | Reason / missing evidence |",
+        "| --- | --- | --- | --- |",
+    ])
+
+    for control in baseline["controls"]:
+        proposal = proposals.get(control["control_id"])
+        proposed = proposal["proposed_status"] if proposal else "Not assessed"
+        reason = proposal["rationale"] if proposal else control["reason"]
+        missing = (
+            proposal["missing_evidence"]
+            if proposal else control["evidence_required"]
+        )
+        if missing and control["status"] != "pass":
+            reason += " Missing: " + "; ".join(missing[:3])
+
+        lines.append(
+            f"| {cell(control['control_id'] + ': ' + control['title'])} "
+            f"| {cell(control['status'])} "
+            f"| {cell(proposed)} "
+            f"| {cell(reason[:1200])} |"
+        )
+
+    if ai:
+        rejected = len(ai.get("validation_errors", []))
+        lines.extend([
+            "",
+            f"Controls downgraded for invalid evidence citations: {rejected}.",
+        ])
+    else:
+        lines.extend([
+            "",
+            "**AI assessment did not complete. Policy review remains incomplete.**",
+        ])
+
+    lines.extend([
+        "",
+        "Source excerpts are limited. Runtime and deployment testing have not run.",
     ])
 
 
