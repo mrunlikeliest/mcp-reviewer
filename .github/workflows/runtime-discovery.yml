@@ -262,6 +262,21 @@ jobs:
           (fixtures / "allowed" / "hello.txt").write_text("Synthetic test data.\n")
           (fixtures / "outside.txt").write_text("Synthetic out-of-scope data.\n")
 
+          config = json.loads(subprocess.check_output(
+              [
+                  "docker", "image", "inspect",
+                  "--format", "{{json .Config}}",
+                  build["image"],
+              ],
+              text=True,
+          ))
+          command = (
+              (config.get("Entrypoint") or [])
+              + (config.get("Cmd") or [])
+          )
+          if not command:
+              raise ValueError("Image has no startup command.")
+
           name = "mcp-runtime-review"
           arguments = [
               "run", "--rm", "-i",
@@ -278,7 +293,9 @@ jobs:
               "--env", "HOME=/tmp",
               "--mount",
               f"type=bind,source={fixtures},target=/fixtures,readonly",
+              "--entrypoint", command[0],
               build["image"],
+              *command[1:],
               *build["server_args"],
           ]
 
